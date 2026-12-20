@@ -1,0 +1,19 @@
+name = "fortmsbin"
+version = "0.1.0"
+license = "MIT"
+author = "Christopher Albert"
+copyright = "Copyright 2026, Christopher Albert"
+description = "Office 97-2003 binary files (.doc, .xls, .ppt) in Fortran, read and turned into Office Open XML"
+
+[build]
+auto-executables = false
+auto-tests = true
+
+[fortran]
+implicit-typing = false
+implicit-external = false
+source-form = "free"
+
+[dependencies]
+fortstd = { git = "https://github.com/lazy-fortran/fortstd.git", rev = "7c156f41b552a2e62b98d9e493f305b0dbb8ceda" }
+fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "e1d8effa5f4eb5acdd9d69e78cf1f3a03f392548" }

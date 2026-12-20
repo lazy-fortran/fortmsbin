@@ -17,3 +17,7 @@ source-form = "free"
 [dependencies]
 fortstd = { git = "https://github.com/lazy-fortran/fortstd.git", rev = "7c156f41b552a2e62b98d9e493f305b0dbb8ceda" }
 fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "e1d8effa5f4eb5acdd9d69e78cf1f3a03f392548" }
+[[executable]]
+name = "fortmsbin"
+source-dir = "app"
+main = "main.f90"

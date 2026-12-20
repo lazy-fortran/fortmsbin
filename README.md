@@ -19,6 +19,8 @@ call doc_to_docx(bytes, docx, st)
 Not read yet: pictures, headers and footers, footnotes, lists' numbering,
 cell formats and charts, slide masters and drawings, and encrypted files.
 
-Built with [fpm](https://fpm.fortran-lang.org/): `fpm test`. The test files in
+The command `fortmsbin IN OUT` converts one file. Word, Excel and PowerPoint
+open the converted test files. Built with [fpm](https://fpm.fortran-lang.org/):
+`fpm test`. The test files in
 `test/data` were written by Word, Excel and PowerPoint from the text in the
 tests.

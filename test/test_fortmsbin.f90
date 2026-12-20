@@ -11,6 +11,7 @@ program test_fortmsbin
     call check_doc()
     call check_xls()
     call check_ppt()
+    call check_pictures_lists()
     if (failures > 0) error stop 1
     print '(a)', "fortmsbin: all checks passed"
 contains
@@ -129,6 +130,37 @@ contains
             index(s2, ">Second point with Grüße<") > 0, "the second slide's points")
         call check(count_of(s2, "<a:buChar") == 2, "two bullet points")
     end subroutine check_ppt
+
+    subroutine check_pictures_lists()
+        !! Word's and PowerPoint's test files with a picture (200 by 120 px):
+        !! in the document an inline PNG at 150 by 90 pt, a bulleted list in
+        !! Symbol's bullet and a numbered one; on the slide a picture shape
+        !! at 300 by 180 pt and the title where its placeholder stands.
+        integer(int8), allocatable :: b(:), out(:)
+        type(status_t) :: st
+        character(len=:), allocatable :: x, n, s1
+        call read_file("test/data/pictures.doc", b, st)
+        call doc_to_docx(b, out, st)
+        call check(st%ok(), "the Word file with a picture converts")
+        if (.not. st%ok()) return
+        x = part(out, "word/document.xml")
+        call check(index(x, '<wp:extent cx="1905000" cy="1143000"/>') > 0, "the picture at 150 by 90 pt")
+        call check(len(part(out, "word/media/image1.png")) > 100, "its PNG in the package")
+        call check(count_of(x, "<w:numPr>") == 4, "four list paragraphs")
+        n = part(out, "word/numbering.xml")
+        call check(index(n, '<w:numFmt w:val="bullet"/><w:lvlText w:val="&#61623;"/>') > 0 .and. &
+            index(n, '<w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>') > 0, "a bulleted and a numbered list")
+        call read_file("test/data/pictures.ppt", b, st)
+        call ppt_to_pptx(b, out, st)
+        call check(st%ok(), "the PowerPoint file with a picture converts")
+        if (.not. st%ok()) return
+        s1 = part(out, "ppt/slides/slide1.xml")
+        call check(index(s1, '<a:off x="1270000" y="1905000"/><a:ext cx="3810000" cy="2286000"/>') > 0, &
+            "the picture at (100, 150) pt, 300 by 180 pt")
+        call check(len(part(out, "ppt/media/image1.png")) > 100, "its PNG in the deck")
+        call check(index(part(out, "ppt/slides/_rels/slide1.xml.rels"), 'Target="../media/image1.png"') > 0, &
+            "the slide's relationship to it")
+    end subroutine check_pictures_lists
 
     integer function count_of(s, what) result(n)
         character(*), intent(in) :: s, what

@@ -8,6 +8,7 @@ module msb_ppt
     use fortzip, only: zip_writer_t, zip_add, zip_finish
     use msb_cfb, only: cfb_t, cfb_open, cfb_stream, le16, le32, lei32
     use msb_text, only: cp1252, xml_text, itoa
+    use msb_art, only: find_blip
     implicit none
     private
 
@@ -22,11 +23,21 @@ module msb_ppt
         integer :: kind = 4                ! 0 title, 1 body, 4 other ... (TextHeaderAtom)
         character(len=:), allocatable :: text
         integer :: x = -1, y = -1, w = -1, h = -1   ! master units (576 per inch)
+        ! a picture: its BLIP's number in the store (1 on), then its image
+        integer :: pic = 0
     end type box_t
+
+    type :: image_t
+        character(len=:), allocatable :: ext
+        integer(int8), allocatable :: bytes(:)
+    end type image_t
 
     type :: slide_t
         type(box_t), allocatable :: boxes(:)
         integer :: persist = 0
+        ! the outline texts of the slide list, then placed by their
+        ! placeholders' anchors (OutlineTextRefAtom)
+        integer :: n_outline = 0
     end type slide_t
 
 contains
@@ -39,8 +50,14 @@ contains
         type(cfb_t) :: f
         integer(int8), allocatable :: pd(:), cu(:)
         integer, allocatable :: offsets(:)
-        integer :: edit, doc, at, sx, sy
+        integer :: edit, doc, at, sx, sy, k, j, n
         type(slide_t), allocatable :: slides(:)
+        integer(int8), allocatable :: pics(:)
+        integer, allocatable :: blip_at(:)
+        type(image_t), allocatable :: images(:), grown(:)
+        integer(int8), allocatable :: img(:)
+        character(len=:), allocatable :: ext
+        type(status_t) :: st2
         call cfb_open(bytes, f, st)
         if (.not. st%ok()) return
         call cfb_stream(f, "PowerPoint Document", pd, st)
@@ -65,8 +82,27 @@ contains
         end if
         sx = 5760
         sy = 4320
-        call read_document(pd, at, offsets, sx, sy, slides)
-        call package(slides, sx, sy, out)
+        call read_document(pd, at, offsets, sx, sy, slides, blip_at)
+        ! the pictures: each BLIP of the store in the Pictures stream
+        call cfb_stream(f, "Pictures", pics, st2)
+        allocate (images(0))
+        do k = 1, size(slides)
+            do j = 1, size(slides(k)%boxes)
+                n = slides(k)%boxes(j)%pic
+                slides(k)%boxes(j)%pic = 0
+                if (n < 1 .or. n > size(blip_at) .or. .not. allocated(pics)) cycle
+                if (blip_at(n) < 0) cycle
+                call find_blip(pics, blip_at(n), size(pics), img, ext)
+                if (.not. allocated(img)) cycle
+                allocate (grown(size(images) + 1))
+                grown(1:size(images)) = images
+                grown(size(grown))%ext = ext
+                grown(size(grown))%bytes = img
+                call move_alloc(grown, images)
+                slides(k)%boxes(j)%pic = size(images)
+            end do
+        end do
+        call package(slides, sx, sy, images, out)
     end subroutine ppt_to_pptx
 
     subroutine persist_offsets(pd, first_edit, offsets)
@@ -111,7 +147,7 @@ contains
         end do
     end subroutine persist_offsets
 
-    subroutine read_document(pd, at, offsets, sx, sy, slides)
+    subroutine read_document(pd, at, offsets, sx, sy, slides, blip_at)
         !! The slide size and the slides of the document container at `at`:
         !! the placeholders' text from the slide list, the other text boxes
         !! from each slide's drawing.
@@ -119,10 +155,11 @@ contains
         integer, intent(in) :: at, offsets(:)
         integer, intent(inout) :: sx, sy
         type(slide_t), allocatable, intent(out) :: slides(:)
+        integer, allocatable, intent(out) :: blip_at(:)
         integer :: p, end_, typ, ln, q, qend, kind, n, k
         type(slide_t), allocatable :: grown(:)
         type(box_t) :: box
-        allocate (slides(0))
+        allocate (slides(0), blip_at(0))
         n = 0
         kind = 4
         p = at + 8
@@ -130,7 +167,11 @@ contains
         do while (p + 8 <= end_)
             typ = le16(pd, p + 2)
             ln = lei32(pd, p + 4)
-            if (typ == RT_DOCUMENT_ATOM) then
+            if (typ == int(z'040B')) then
+                ! the drawing group: its BLIP store's entries and where each
+                ! BLIP lies in the Pictures stream
+                call blip_store(pd, p + 8, p + 8 + ln, blip_at)
+            else if (typ == RT_DOCUMENT_ATOM) then
                 sx = lei32(pd, p + 8)
                 sy = lei32(pd, p + 12)
             else if (typ == RT_SLWT .and. ishft(le16(pd, p), -4) == 0) then
@@ -153,6 +194,7 @@ contains
                             box%kind = kind
                             box%text = atom_text(pd, q)
                             slides(n)%boxes = [slides(n)%boxes, box]
+                            slides(n)%n_outline = slides(n)%n_outline + 1
                         end if
                     end select
                     q = q + 8 + lei32(pd, q + 4)
@@ -170,6 +212,28 @@ contains
         end do
     end subroutine read_document
 
+    recursive subroutine blip_store(pd, lo, hi, blip_at)
+        !! The BSEs of the store (0xF001) below records lo..hi: each BLIP's
+        !! offset in the Pictures stream (foDelay).
+        integer(int8), intent(in) :: pd(:)
+        integer, intent(in) :: lo, hi
+        integer, allocatable, intent(inout) :: blip_at(:)
+        integer :: p, typ, ln, ver
+        p = lo
+        do while (p + 8 <= hi)
+            ver = iand(le16(pd, p), 15)
+            typ = le16(pd, p + 2)
+            ln = lei32(pd, p + 4)
+            if (ln < 0) exit
+            if (typ == int(z'F007')) then
+                blip_at = [blip_at, lei32(pd, p + 8 + 28)]
+            else if (ver == 15) then
+                call blip_store(pd, p + 8, p + 8 + ln, blip_at)
+            end if
+            p = p + 8 + ln
+        end do
+    end subroutine blip_store
+
     recursive subroutine drawing_boxes(pd, lo, hi, s)
         !! The text boxes in records lo..hi: each shape container's anchor
         !! and the text of its client text box.
@@ -179,6 +243,7 @@ contains
         integer :: p, typ, ln, ver, q, kind
         type(box_t) :: box
         logical :: has_text
+        integer :: ref
         p = lo
         do while (p + 8 <= hi)
             ver = iand(le16(pd, p), 15)
@@ -188,6 +253,7 @@ contains
             if (typ == RT_SP_CONTAINER) then
                 box = box_t()
                 has_text = .false.
+                ref = 0
                 kind = 4
                 q = p + 8
                 do while (q + 8 <= p + 8 + ln)
@@ -206,16 +272,35 @@ contains
                         end if
                     case (RT_CLIENT_TEXTBOX)
                         call textbox(q + 8, q + 8 + lei32(pd, q + 4))
+                    case (int(z'F00B'))
+                        ! the shape's properties: pib, its picture's BLIP
+                        call properties(q + 8, ishft(le16(pd, q), -4))
                     end select
                     q = q + 8 + lei32(pd, q + 4)
                 end do
-                if (has_text) s%boxes = [s%boxes, box]
+                if (ref >= 1 .and. ref <= s%n_outline .and. box%w > 0) then
+                    s%boxes(ref)%x = box%x
+                    s%boxes(ref)%y = box%y
+                    s%boxes(ref)%w = box%w
+                    s%boxes(ref)%h = box%h
+                else if (has_text .or. box%pic > 0) then
+                    s%boxes = [s%boxes, box]
+                end if
             else if (ver == 15) then
                 call drawing_boxes(pd, p + 8, p + 8 + ln, s)
             end if
             p = p + 8 + ln
         end do
     contains
+        subroutine properties(a, count)
+            integer, intent(in) :: a, count
+            integer :: k2, id
+            do k2 = 0, count - 1
+                id = iand(le16(pd, a + 6 * k2), 16383)
+                if (id == 260) box%pic = lei32(pd, a + 6 * k2 + 2)
+            end do
+        end subroutine properties
+
         subroutine textbox(a, b)
             integer, intent(in) :: a, b
             integer :: r
@@ -228,6 +313,9 @@ contains
                     box%kind = kind
                     box%text = atom_text(pd, r)
                     has_text = .true.
+                case (int(z'0F9E'))
+                    ! a placeholder: the slide list's text number `index` stands here
+                    ref = lei32(pd, r + 8) + 1
                 end select
                 r = r + 8 + lei32(pd, r + 4)
             end do
@@ -271,10 +359,12 @@ contains
         s = b%str()
     end function atom_text
 
-    subroutine package(slides, sx, sy, out)
-        !! The parts of a presentation with the slides in master units.
+    subroutine package(slides, sx, sy, images, out)
+        !! The parts of a presentation with the slides in master units and
+        !! their pictures.
         type(slide_t), intent(in) :: slides(:)
         integer, intent(in) :: sx, sy
+        type(image_t), intent(in) :: images(:)
         integer(int8), allocatable, intent(out) :: out(:)
         type(zip_writer_t) :: z
         type(builder_t) :: types, pres, rels
@@ -289,7 +379,9 @@ contains
         integer :: k
         call types%add(HEAD // '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' // &
             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' // &
-            '<Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ' // &
+            '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType=' // &
+            '"image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="bmp" ' // &
+            'ContentType="image/bmp"/><Override PartName="/ppt/presentation.xml" ' // &
             'ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>' // &
             '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-' // &
             'officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.' // &
@@ -311,7 +403,10 @@ contains
                 '><p:cSld><p:spTree>' // TREE // shapes(slides(k)) // '</p:spTree></p:cSld></p:sld>'))
             call zip_add(z, "ppt/slides/_rels/slide" // itoa(k) // ".xml.rels", str_to_bytes(HEAD // &
                 '<Relationships xmlns="' // PKG // '"><Relationship Id="rId1" Type="' // REL // 'slideLayout" ' // &
-                'Target="../slideLayouts/slideLayout1.xml"/></Relationships>'))
+                'Target="../slideLayouts/slideLayout1.xml"/>' // picture_rels(slides(k)) // '</Relationships>'))
+        end do
+        do k = 1, size(images)
+            call zip_add(z, "ppt/media/image" // itoa(k) // "." // images(k)%ext, images(k)%bytes, 0)
         end do
         call types%add('</Types>')
         call pres%add('</p:sldIdLst><p:sldSz cx="' // itoa(emu(sx)) // '" cy="' // itoa(emu(sy)) // '"/>' // &
@@ -345,6 +440,30 @@ contains
             emu = nint(real(units, 8) * 1587.5d0)
         end function emu
 
+        function anchor_of(kind) result(a)
+            integer, intent(in) :: kind
+            character(len=3) :: a
+            select case (kind)
+            case (6); a = "b"
+            case (0); a = "ctr"
+            case default; a = "t"
+            end select
+        end function anchor_of
+
+        function picture_rels(s) result(xml)
+            !! The relationships of a slide's pictures, by their image numbers.
+            type(slide_t), intent(in) :: s
+            character(len=:), allocatable :: xml
+            integer :: j
+            xml = ""
+            do j = 1, size(s%boxes)
+                if (s%boxes(j)%pic <= 0) cycle
+                if (index(xml, '"rIdImage' // itoa(s%boxes(j)%pic) // '"') > 0) cycle
+                xml = xml // '<Relationship Id="rIdImage' // itoa(s%boxes(j)%pic) // '" Type="' // REL // 'image" ' // &
+                    'Target="../media/image' // itoa(s%boxes(j)%pic) // '.' // images(s%boxes(j)%pic)%ext // '"/>'
+            end do
+        end function picture_rels
+
         function shapes(s) result(xml)
             !! A slide's text boxes: placed where the file says, else a title
             !! across the top and the body below it.
@@ -355,6 +474,16 @@ contains
             xml = ""
             do j = 1, size(s%boxes)
                 associate (b => s%boxes(j))
+                    if (b%pic > 0 .and. b%w > 0 .and. b%h > 0) then
+                        xml = xml // '<p:pic><p:nvPicPr><p:cNvPr id="' // itoa(j + 1) // '" name="Picture ' // &
+                            itoa(j) // '"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdImage' // &
+                            itoa(b%pic) // '"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm>' // &
+                            '<a:off x="' // itoa(emu(b%x)) // '" y="' // itoa(emu(b%y)) // '"/><a:ext cx="' // &
+                            itoa(emu(b%w)) // '" cy="' // itoa(emu(b%h)) // '"/></a:xfrm><a:prstGeom prst="rect">' // &
+                            '<a:avLst/></a:prstGeom></p:spPr></p:pic>'
+                        cycle
+                    end if
+                    if (.not. allocated(b%text)) cycle
                     title = b%kind == 0 .or. b%kind == 6
                     bullets = b%kind == 1 .or. b%kind == 7 .or. b%kind == 8
                     if (b%w > 0 .and. b%h > 0) then
@@ -373,14 +502,19 @@ contains
                         w = sx - sx / 6
                         h = sy - sy / 4 - sy / 12
                     end if
-                    size_ = merge(4000, merge(2400, 1800, bullets .or. b%kind == 5), title)
-                    if (b%kind == 6) size_ = 4400
+                    ! the Office theme's sizes: titles 44 pt, body text 28, subtitles 24
+                    size_ = 1800
+                    if (title) size_ = 4400
+                    if (bullets) size_ = 2800
+                    if (b%kind == 5) size_ = 2400
+                    ! a title slide's title: 60 pt, standing on the box's foot
+                    if (b%kind == 6) size_ = 6000
                     xml = xml // '<p:sp><p:nvSpPr><p:cNvPr id="' // itoa(j + 1) // '" name="Text ' // itoa(j) // &
                         '"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="' // itoa(emu(x)) // &
                         '" y="' // itoa(emu(y)) // '"/><a:ext cx="' // itoa(emu(w)) // '" cy="' // itoa(emu(h)) // &
                         '"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>' // &
-                        '<p:txBody><a:bodyPr wrap="square" anchor="' // trim(merge("ctr", "t  ", title)) // &
-                        '"><a:normAutofit/></a:bodyPr><a:lstStyle/>' // paragraphs(b%text, size_, bullets, &
+                        '<p:txBody><a:bodyPr wrap="square" anchor="' // trim(anchor_of(b%kind)) // &
+                        '"/><a:lstStyle/>' // paragraphs(b%text, size_, bullets, &
                         b%kind == 5 .or. b%kind == 6) // '</p:txBody></p:sp>'
                 end associate
             end do

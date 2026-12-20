@@ -11,6 +11,7 @@ module msb_doc
     use fortzip, only: zip_writer_t, zip_add, zip_finish
     use msb_cfb, only: cfb_t, cfb_open, cfb_stream, le16, le32, lei32
     use msb_text, only: cp1252, xml_text, itoa
+    use msb_art, only: find_blip
     implicit none
     private
 
@@ -20,6 +21,9 @@ module msb_doc
     type :: chp_t
         integer :: bold = -1, italic = -1, underline = -1, strike = -1, hps = -1, color = -1, font = -1
         logical :: vanish = .false.
+        ! a picture: its place in the Data stream (sprmCPicLocation), special
+        integer :: pic = -1
+        logical :: special = .false.
     end type chp_t
 
     ! paragraph properties: -huge not set
@@ -29,7 +33,25 @@ module msb_doc
         integer :: before = NONE, after = NONE, line = NONE, line_rule = 0
         logical :: in_table = .false., ttp = .false.
         integer, allocatable :: edges(:)
+        ! in a list: its list format override (1 on) and level
+        integer :: ilfo = 0, ilvl = 0
+        ! no space between paragraphs of the same style (sprmPFContextualSpacing)
+        logical :: contextual = .false.
     end type pap_t
+
+    ! a list: its id and each level's number format (Word's nfc: 0 decimal,
+    ! 1 and 2 Roman, 3 and 4 letters, 23 bullet), start, text with
+    ! placeholders and indents
+    type :: list_t
+        integer :: lsid = 0
+        integer :: nfc(9) = 0, start(9) = 1, left(9) = -1, first(9) = 0
+        character(len=32) :: text(9) = ""
+    end type list_t
+
+    type :: image_t
+        character(len=:), allocatable :: ext
+        integer(int8), allocatable :: bytes(:)
+    end type image_t
 
     type :: style_t
         character(len=:), allocatable :: name
@@ -62,6 +84,13 @@ contains
         integer :: depth, ftc
         logical :: in_code(16)
         character(len=:), allocatable :: base_font
+        ! the Data stream (pictures), the lists and the pictures written
+        integer(int8), allocatable :: data(:)
+        type(list_t), allocatable :: lists(:)
+        integer, allocatable :: lfo_lsid(:)
+        type(image_t), allocatable :: images(:)
+        logical, allocatable :: lfo_used(:)
+        type(status_t) :: st2
         call cfb_open(bytes, f, st)
         if (.not. st%ok()) return
         call cfb_stream(f, "WordDocument", wd, st)
@@ -99,10 +128,14 @@ contains
             if (len_trim(fonts(ftc + 1)) > 0) base_font = trim(fonts(ftc + 1))
         end if
         sect = section(wd, tbl, fc(6), lcb(6))
+        call cfb_stream(f, "Data", data, st2)
+        call read_lists(tbl, fc(73), lcb(73), fc(74), lcb(74), lists, lfo_lsid)
+        allocate (images(0), lfo_used(size(lfo_lsid)))
+        lfo_used = .false.
         depth = 0
         in_code = .false.
         body = document_body()
-        call package(body, sect, base_font, out)
+        call package(body, sect, base_font, numbering_xml(), images, out)
     contains
         integer function fc(i)
             integer, intent(in) :: i
@@ -210,6 +243,11 @@ contains
             name = ""
             if (pp%istd >= 0 .and. pp%istd < size(styles)) name = styles(pp%istd + 1)%name
             if (len(style_id(name)) > 0) call b%add("<w:pStyle w:val=""" // style_id(name) // """/>")
+            if (pp%ilfo >= 1 .and. pp%ilfo <= size(lfo_lsid)) then
+                call b%add("<w:numPr><w:ilvl w:val=""" // itoa(max(0, min(8, pp%ilvl))) // """/><w:numId w:val=""" // &
+                    itoa(pp%ilfo) // """/></w:numPr>")
+                lfo_used(pp%ilfo) = .true.
+            end if
             if (pp%before /= NONE .or. pp%after /= NONE .or. pp%line /= NONE) then
                 call b%add("<w:spacing")
                 if (pp%before /= NONE) call b%add(" w:before=""" // itoa(pp%before) // """")
@@ -238,11 +276,14 @@ contains
                 end if
                 call b%add("/>")
             end if
+            if (pp%contextual) call b%add("<w:contextualSpacing/>")
             select case (pp%jc)
             case (1); call b%add("<w:jc w:val=""center""/>")
             case (2); call b%add("<w:jc w:val=""right""/>")
             case (3); call b%add("<w:jc w:val=""both""/>")
             end select
+            ! the paragraph mark's look, which list numbers take
+            if (hi >= 0 .and. hi < ncp) call b%add(rpr(chp_at(fcs(hi + 1), pp%istd)))
             call b%add("</w:pPr>")
             open = .false.
             do q = lo, hi - 1
@@ -266,8 +307,15 @@ contains
                 if (depth > 0) then
                     if (any(in_code(1:depth))) cycle
                 end if
-                if (ch == 1 .or. ch == 8 .or. ch == 2 .or. ch == 5 .or. ch == 31) cycle
                 c = chp_at(fcs(q + 1), pp%istd)
+                if (ch == 1 .and. c%special .and. c%pic >= 0) then
+                    ! an inline picture, in a run of its own
+                    if (open) call b%add(run%str() // "</w:r>")
+                    open = .false.
+                    call b%add(picture_run(c%pic))
+                    cycle
+                end if
+                if (ch == 1 .or. ch == 8 .or. ch == 2 .or. ch == 5 .or. ch == 31) cycle
                 if (c%vanish) cycle
                 if (.not. open .or. .not. same(c, now)) then
                     if (open) call b%add(run%str() // "</w:r>")
@@ -292,6 +340,101 @@ contains
             ! adjacent text elements of one run joined
             xml = joined(xml)
         end function paragraph
+
+        function picture_run(at) result(xml)
+            !! The picture at byte `at` of the Data stream (PICF, then
+            !! OfficeArt records holding its BLIP) as an inline drawing, at
+            !! the size the PICF gives (twips times the scale in per mille).
+            integer, intent(in) :: at
+            character(len=:), allocatable :: xml, ext
+            integer :: lcb_, cbh, w, h, start, n
+            integer(int8), allocatable :: img(:)
+            type(image_t), allocatable :: grown(:)
+            xml = ""
+            if (.not. allocated(data)) return
+            if (at < 0 .or. at + 68 > size(data)) return
+            lcb_ = lei32(data, at)
+            cbh = le16(data, at + 4)
+            w = nint(real(le16(data, at + 28)) * real(le16(data, at + 32)) / 1000.0)
+            h = nint(real(le16(data, at + 30)) * real(le16(data, at + 34)) / 1000.0)
+            start = at + cbh
+            ! a named picture (mm 0x66) has its name first
+            if (le16(data, at + 6) == 102) start = start + 1 + iand(int(data(min(size(data), start + 1))), 255)
+            call find_blip(data, start, min(size(data), at + lcb_), img, ext)
+            if (.not. allocated(img)) return
+            if (w <= 0 .or. h <= 0) return
+            n = size(images) + 1
+            allocate (grown(n))
+            grown(1:n - 1) = images
+            grown(n)%ext = ext
+            grown(n)%bytes = img
+            call move_alloc(grown, images)
+            xml = '<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="' // &
+                itoa(w * 635) // '" cy="' // itoa(h * 635) // '"/><wp:docPr id="' // itoa(n) // '" name="Picture ' // &
+                itoa(n) // '"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' // &
+                '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic ' // &
+                'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr ' // &
+                'id="' // itoa(n) // '" name="image' // itoa(n) // '.' // ext // '"/><pic:cNvPicPr/></pic:nvPicPr>' // &
+                '<pic:blipFill><a:blip r:embed="rIdImage' // itoa(n) // '"/><a:stretch><a:fillRect/></a:stretch>' // &
+                '</pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' // itoa(w * 635) // '" cy="' // &
+                itoa(h * 635) // '"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>' // &
+                '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>'
+        end function picture_run
+
+        function numbering_xml() result(xml)
+            !! The lists the paragraphs use, one numbering each, so each list
+            !! counts from its start.
+            character(len=:), allocatable :: xml
+            integer :: q, j, lv, left, hang, start
+            character(len=:), allocatable :: fmt, text
+            xml = ""
+            do q = 1, size(lfo_lsid)
+                if (.not. lfo_used(q)) cycle
+                j = 0
+                do lv = 1, size(lists)
+                    if (lists(lv)%lsid == lfo_lsid(q)) j = lv
+                end do
+                xml = xml // '<w:abstractNum w:abstractNumId="' // itoa(q) // '"><w:multiLevelType ' // &
+                    'w:val="hybridMultilevel"/>'
+                do lv = 1, 9
+                    fmt = "decimal"
+                    text = "%" // itoa(lv) // "."
+                    left = 720 * lv
+                    hang = 360
+                    start = 1
+                    if (j > 0) then
+                        fmt = number_format(lists(j)%nfc(lv))
+                        text = trim(lists(j)%text(lv))
+                        start = lists(j)%start(lv)
+                        if (lists(j)%left(lv) >= 0) left = lists(j)%left(lv)
+                        if (lists(j)%first(lv) < 0) hang = -lists(j)%first(lv)
+                    end if
+                    ! a simple list's other levels, or a level without text
+                    if (len(text) == 0) then
+                        if (fmt == "bullet") then
+                            text = "&#8226;"
+                        else
+                            text = "%" // itoa(lv) // "."
+                        end if
+                    end if
+                    xml = xml // '<w:lvl w:ilvl="' // itoa(lv - 1) // '"><w:start w:val="' // itoa(start) // &
+                        '"/><w:numFmt w:val="' // fmt // '"/><w:lvlText w:val="' // text // &
+                        '"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="' // itoa(left) // '" w:hanging="' // &
+                        itoa(hang) // '"/></w:pPr>'
+                    if (fmt == "bullet" .and. index(text, "&#61") == 1) then
+                        xml = xml // '<w:rPr><w:rFonts w:ascii="Symbol" w:hAnsi="Symbol" w:hint="default"/></w:rPr>'
+                    else if (fmt == "bullet") then
+                        xml = xml // '<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr>'
+                    end if
+                    xml = xml // '</w:lvl>'
+                end do
+                xml = xml // '</w:abstractNum>'
+            end do
+            do q = 1, size(lfo_lsid)
+                if (.not. lfo_used(q)) cycle
+                xml = xml // '<w:num w:numId="' // itoa(q) // '"><w:abstractNumId w:val="' // itoa(q) // '"/></w:num>'
+            end do
+        end function numbering_xml
 
         function rpr(c) result(s)
             type(chp_t), intent(in) :: c
@@ -487,6 +630,8 @@ contains
                     c%color = iand(int(g(at + 3)), 255) * 65536 + iand(int(g(at + 4)), 255) * 256 + &
                     iand(int(g(at + 5)), 255)
             case (int(z'4A4F')); c%font = le16(g, at + 2)
+            case (int(z'6A03')); c%pic = lei32(g, at + 2)
+            case (int(z'0855')); c%special = v /= 0
             end select
             at = at + 2 + n
         end do
@@ -537,6 +682,9 @@ contains
                 p%line = s16(le16(g, at + 2))
                 p%line_rule = le16(g, at + 4)
             case (int(z'6649')); if (lei32(g, at + 2) > 0) p%in_table = .true.
+            case (int(z'460B')); p%ilfo = le16(g, at + 2)
+            case (int(z'246D')); p%contextual = v /= 0
+            case (int(z'260A')); p%ilvl = v
             case (int(z'D608'))
                 ! sprmTDefTable: the cells' edges
                 cells = iand(int(g(min(size(g), at + 5))), 255)
@@ -733,6 +881,86 @@ contains
         end do
     end subroutine read_styles
 
+    subroutine read_lists(tbl, fc_lst, lcb_lst, fc_lfo, lcb_lfo, lists, lfo_lsid)
+        !! The lists (PlfLst: each LSTF, then each list's levels, LVLF with
+        !! its paragraph and character properties and number text) and the
+        !! list of each format override (PlfLfo: its list's id).
+        integer(int8), intent(in) :: tbl(:)
+        integer, intent(in) :: fc_lst, lcb_lst, fc_lfo, lcb_lfo
+        type(list_t), allocatable, intent(out) :: lists(:)
+        integer, allocatable, intent(out) :: lfo_lsid(:)
+        integer :: n, k, at, lv, levels, cbp, cbc, cch, u, q
+        logical, allocatable :: simple(:)
+        type(pap_t) :: p
+        character(len=:), allocatable :: text
+        allocate (lists(0), lfo_lsid(0))
+        if (lcb_lst > 2 .and. fc_lst + lcb_lst <= size(tbl)) then
+            n = le16(tbl, fc_lst)
+            deallocate (lists)
+            allocate (lists(n), simple(n))
+            do k = 1, n
+                at = fc_lst + 2 + 28 * (k - 1)
+                lists(k)%lsid = lei32(tbl, at)
+                simple(k) = btest(iand(int(tbl(at + 26 + 1)), 255), 0)
+            end do
+            ! the levels follow the lists
+            at = fc_lst + 2 + 28 * n
+            do k = 1, n
+                levels = merge(1, 9, simple(k))
+                do lv = 1, levels
+                    if (at + 28 > size(tbl)) exit
+                    lists(k)%start(lv) = lei32(tbl, at)
+                    lists(k)%nfc(lv) = iand(int(tbl(at + 4 + 1)), 255)
+                    cbc = iand(int(tbl(at + 24 + 1)), 255)
+                    cbp = iand(int(tbl(at + 25 + 1)), 255)
+                    p = pap_t()
+                    if (cbp > 0) call apply_pap(tbl(at + 28 + 1:at + 28 + cbp), p)
+                    if (p%left /= NONE) lists(k)%left(lv) = p%left
+                    if (p%first /= NONE) lists(k)%first(lv) = p%first
+                    at = at + 28 + cbp + cbc
+                    ! the number text: placeholders 0..8 stand for the levels' numbers
+                    cch = le16(tbl, at)
+                    text = ""
+                    do q = 0, cch - 1
+                        u = le16(tbl, at + 2 + 2 * q)
+                        if (u < 9) then
+                            text = text // "%" // itoa(u + 1)
+                        else if (u >= 61440) then
+                            ! a symbol font's character, as Word writes Symbol's bullet
+                            text = text // "&#" // itoa(u) // ";"
+                        else
+                            text = text // xml_text(u)
+                        end if
+                    end do
+                    lists(k)%text(lv) = text
+                    at = at + 2 + 2 * cch
+                end do
+            end do
+        end if
+        if (lcb_lfo > 4 .and. fc_lfo + lcb_lfo <= size(tbl)) then
+            n = lei32(tbl, fc_lfo)
+            if (n < 0 .or. n > 10000) return
+            deallocate (lfo_lsid)
+            allocate (lfo_lsid(n))
+            do k = 1, n
+                lfo_lsid(k) = lei32(tbl, fc_lfo + 4 + 16 * (k - 1))
+            end do
+        end if
+    end subroutine read_lists
+
+    function number_format(nfc) result(s)
+        integer, intent(in) :: nfc
+        character(len=:), allocatable :: s
+        select case (nfc)
+        case (1); s = "upperRoman"
+        case (2); s = "lowerRoman"
+        case (3); s = "upperLetter"
+        case (4); s = "lowerLetter"
+        case (23); s = "bullet"
+        case default; s = "decimal"
+        end select
+    end function number_format
+
     subroutine read_fonts(tbl, fc_f, lcb_f, fonts)
         !! The font table's names, by font index.
         integer(int8), intent(in) :: tbl(:)
@@ -795,28 +1023,42 @@ contains
             """ w:header=""720"" w:footer=""720"" w:gutter=""0""/></w:sectPr>"
     end function section
 
-    subroutine package(body, sect, font, out)
-        !! The parts of a Word document around the body, `font` the default.
-        character(*), intent(in) :: body, sect, font
+    subroutine package(body, sect, font, numbering, images, out)
+        !! The parts of a Word document around the body, `font` the default,
+        !! with the lists' numbering and the pictures.
+        character(*), intent(in) :: body, sect, font, numbering
+        type(image_t), intent(in) :: images(:)
         integer(int8), allocatable, intent(out) :: out(:)
         type(zip_writer_t) :: z
         character(*), parameter :: W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
         character(*), parameter :: REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
-        character(len=:), allocatable :: styles
+        character(len=:), allocatable :: styles, rels
         integer :: k
         call zip_add(z, "[Content_Types].xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' // &
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' // &
             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' // &
-            '<Default Extension="xml" ContentType="application/xml"/>' // &
+            '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ' // &
+            'ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="bmp" ' // &
+            'ContentType="image/bmp"/>' // &
             '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.' // &
             'wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/' // &
-            'vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>'))
+            'vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ' // &
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>'))
         call zip_add(z, "_rels/.rels", str_to_bytes('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' // &
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship ' // &
             'Id="rId1" Type="' // REL // 'officeDocument" Target="word/document.xml"/></Relationships>'))
-        call zip_add(z, "word/_rels/document.xml.rels", str_to_bytes('<?xml version="1.0" encoding="UTF-8" ' // &
-            'standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' // &
-            '<Relationship Id="rId1" Type="' // REL // 'styles" Target="styles.xml"/></Relationships>'))
+        rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.' // &
+            'openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="' // REL // &
+            'styles" Target="styles.xml"/><Relationship Id="rId2" Type="' // REL // 'numbering" ' // &
+            'Target="numbering.xml"/>'
+        do k = 1, size(images)
+            rels = rels // '<Relationship Id="rIdImage' // itoa(k) // '" Type="' // REL // 'image" Target="media/' // &
+                'image' // itoa(k) // '.' // images(k)%ext // '"/>'
+            call zip_add(z, "word/media/image" // itoa(k) // "." // images(k)%ext, images(k)%bytes, 0)
+        end do
+        call zip_add(z, "word/_rels/document.xml.rels", str_to_bytes(rels // '</Relationships>'))
+        call zip_add(z, "word/numbering.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' // &
+            '<w:numbering ' // W // '>' // numbering // '</w:numbering>'))
         ! headings and the title as styles, their looks on the runs themselves
         styles = '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/>' // &
             '<w:qFormat/></w:style>' // '<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/>' // &
@@ -833,7 +1075,9 @@ contains
             'w:hAnsi="' // font // '" w:cs="' // font // '"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>' // &
             '</w:rPrDefault><w:pPrDefault/></w:docDefaults>' // styles // '</w:styles>'))
         call zip_add(z, "word/document.xml", str_to_bytes('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' // &
-            '<w:document ' // W // '><w:body>' // body // sect // '</w:body></w:document>'))
+            '<w:document ' // W // ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ' // &
+            'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>' // body // &
+            sect // '</w:body></w:document>'))
         call zip_finish(z, out)
     end subroutine package
 end module msb_doc
